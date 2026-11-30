@@ -44,9 +44,14 @@ on:
         type: boolean
         default: true
       cache_release:
-        description: 'Cache release name (auto from branch + config if empty)'
+        description: 'Cache release name for download (auto from branch + config if empty)'
         required: false
         default: ''
+      force_upload_cache:
+        description: 'Force upload build cache even if cache was restored'
+        required: false
+        type: boolean
+        default: false
 
 env:
   REPO_URL: ${{ inputs.repo_url }}
@@ -71,10 +76,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - name: 检出工作流代码
         uses: actions/checkout@main
 
-      - name: Initialization environment
+      - name: 初始化构建环境
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -92,7 +97,7 @@ jobs:
           sudo wget https://dl.kstore.dev/download/5190/openwrt/mkbootimg -O /usr/bin/mkbootimg
           sudo chmod +x /usr/bin/mkbootimg
 
-      - name: Clone source code
+      - name: 克隆 OpenWrt 源码
         working-directory: /workdir
         run: |
           df -hT
@@ -101,7 +106,7 @@ jobs:
           find openwrt/tools openwrt/toolchain -exec touch -h -d @1600000000 {} +
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-      - name: Set cache release
+      - name: 生成缓存 Release 名称
         id: cache-release
         run: |
           BRANCH="${REPO_BRANCH:-meson}"
@@ -110,16 +115,19 @@ jobs:
           safe_branch=$(echo "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
           safe_config=$(echo "$CONFIG" | sed 's#[^A-Za-z0-9._-]#-#g')
           manual="${{ inputs.cache_release }}"
+          auto_release="buildcache-${safe_branch}-${safe_config}"
           if [ -n "$manual" ]; then
             release="$manual"
           else
-            release="buildcache-${safe_branch}-${safe_config}"
+            release="$auto_release"
           fi
+          # 下载可用手动指定的 release；上传始终用自动生成的名称
+          echo "AUTO_CACHE_RELEASE=$auto_release" >> $GITHUB_ENV
           echo "CACHE_RELEASE=$release" >> $GITHUB_ENV
           echo "release=$release" >> $GITHUB_OUTPUT
-          echo "Cache release: $release"
+          echo "Cache release (download): $release | (upload): $auto_release"
 
-      - name: Load custom feeds
+      - name: 加载自定义 feeds 配置
         run: |
           [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
           [ -e build-files ] && mv build-files openwrt/build-files
@@ -127,20 +135,40 @@ jobs:
           cd openwrt
           $GITHUB_WORKSPACE/$DIY_P1_SH ${{ env.PATCH_VERSION }}
 
-      - name: download dl
+      - name: 下载 dl 源码包缓存
         if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
         run: |
           cd openwrt
-          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/dl.tar.gz
-          tar -xzf dl.tar.gz
+          # 优先下载完整包；不存在则按顺序下载分片后合并
+          fetch_tar() {
+            name="$1"
+            url="https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/${name}.tar.gz"
+            if wget -q "$url" && gzip -t "${name}.tar.gz" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "${name}.tar.gz.part_"* 2>/dev/null || true
+            i=0
+            while wget -q "${url}.part_$(printf '%02d' "$i")"; do
+              i=$((i+1))
+            done
+            rm -f "${name}.tar.gz.part_$(printf '%02d' "$i")" 2>/dev/null || true
+            [ "$i" -gt 0 ] || return 1
+            cat "${name}.tar.gz.part_"* > "${name}.tar.gz"
+            rm -f "${name}.tar.gz.part_"*
+            gzip -t "${name}.tar.gz" 2>/dev/null || return 1
+            return 0
+          }
+          if fetch_tar dl; then
+            tar -xzf dl.tar.gz
+          else
+            echo "dl 缓存不存在或不完整，编译时将自动下载源码"
+            rm -f dl.tar.gz dl.tar.gz.part_*
+          fi
 
-      - name: Update feeds
-        run: cd openwrt && ./scripts/feeds update -a
+      - name: 更新并安装 feeds
+        run: cd openwrt && ./scripts/feeds update -a && ./scripts/feeds install -a
 
-      - name: Install feeds
-        run: cd openwrt && ./scripts/feeds install -a
-
-      - name: Load custom configuration
+      - name: 加载自定义配置
         run: |
           [ -e files ] && mv files openwrt/files
           [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
@@ -148,7 +176,7 @@ jobs:
           cd openwrt
           $GITHUB_WORKSPACE/$DIY_P2_SH ${{ env.PATCH_VERSION }}
 
-      - name: start frpc
+      - name: 启动 frpc 内网穿透
         uses: a520ass/frpc_action@main
         with:
           users: runner
@@ -157,32 +185,54 @@ jobs:
           host_key: ${{ secrets.HOST_KEY }}
           config: ${{ secrets.FRPC_SERVER_CONF }}
 
-      # - name: SSH connection to Actions
+      # - name: 连接 Actions SSH（已注释）
       #   uses: P3TERX/ssh2actions@v1.0.0
       #   if: (inputs.ssh && !cancelled()) || contains(github.event.action, 'ssh')
       #   env:
       #     TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       #     TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
-      - name: defconfig
-        id: defconfig
+      - name: 生成默认配置
         run: |
           cd openwrt
           make defconfig
 
-      - name: Download cache
+      - name: 下载构建缓存
         id: cache-openwrt-restore
         if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
         run: |
-          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/build_dir.tar.gz
-          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/staging_dir.tar.gz
-          tar -xzf build_dir.tar.gz
-          tar -xzf staging_dir.tar.gz
-          # 恢复的文件统一刷新为当前时间，避免比本次新生成的 .config 等文件旧而触发重新编译
-          find staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-* -exec touch -h -d "@$(date +%s)" {} +
-          echo "status=success" >> $GITHUB_OUTPUT
+          cd openwrt
+          # 优先下载完整包；不存在则按顺序下载分片后合并
+          fetch_tar() {
+            name="$1"
+            url="https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/${name}.tar.gz"
+            if wget -q "$url" && gzip -t "${name}.tar.gz" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "${name}.tar.gz.part_"* 2>/dev/null || true
+            i=0
+            while wget -q "${url}.part_$(printf '%02d' "$i")"; do
+              i=$((i+1))
+            done
+            rm -f "${name}.tar.gz.part_$(printf '%02d' "$i")" 2>/dev/null || true
+            [ "$i" -gt 0 ] || return 1
+            cat "${name}.tar.gz.part_"* > "${name}.tar.gz"
+            rm -f "${name}.tar.gz.part_"*
+            gzip -t "${name}.tar.gz" 2>/dev/null || return 1
+            return 0
+          }
+          if fetch_tar build_dir && fetch_tar staging_dir; then
+            tar -xzf build_dir.tar.gz
+            tar -xzf staging_dir.tar.gz
+            # 恢复的文件统一刷新为当前时间，避免比本次新生成的 .config 等文件旧而触发重新编译
+            find staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-* -exec touch -h -d "@$(date +%s)" {} + 2>/dev/null || true
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "构建缓存不存在或不完整，将从零编译工具链"
+            rm -f build_dir.tar.gz staging_dir.tar.gz build_dir.tar.gz.part_* staging_dir.tar.gz.part_*
+          fi
 
-      - name: Compile toolchain
+      - name: 编译工具链
         id: compile-toolchain
         if: steps.cache-openwrt-restore.outputs.status != 'success' && !cancelled()
         run: |
@@ -191,30 +241,49 @@ jobs:
           make -j$(nproc) tools/install toolchain/install || make -j1 V=s tools/install toolchain/install
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: targz build cache
+      - name: 打包构建缓存
         id: cache-targz
-        if: steps.compile-toolchain.outputs.status == 'success' && !cancelled()
+        if: (steps.compile-toolchain.outputs.status == 'success' || (inputs.force_upload_cache && steps.cache-openwrt-restore.outputs.status == 'success')) && !cancelled()
         run: |
           cd openwrt
+          rm -rf buildcache
           mkdir -p buildcache
-          tar -czf buildcache/dl.tar.gz dl
-          tar -czf buildcache/feeds.tar.gz feeds
-          tar -czf buildcache/build_dir.tar.gz build_dir
-          tar -czf buildcache/staging_dir.tar.gz staging_dir
-          ls -lh buildcache
+          for name in dl feeds build_dir staging_dir; do
+            tar -czf "buildcache/${name}.tar.gz" "$name"
+          done
+          # GitHub Release 单文件上限 2GB，超过 1900MiB 自动分片
+          max=$((1900 * 1024 * 1024))
+          cd buildcache
+          for f in *.tar.gz; do
+            size=$(stat -c %s "$f")
+            if [ "$size" -gt "$max" ]; then
+              echo "分片: $f ($size bytes)"
+              split -b 1900M -d -a 2 "$f" "${f}.part_"
+              rm -f "$f"
+            fi
+          done
+          ls -lh
+          cd ..
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: Upload build cache release
+      - name: 上传构建缓存到 Release
         if: steps.cache-targz.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="${CACHE_RELEASE}"
+          tag="${AUTO_CACHE_RELEASE}"
           title="OpenWrt build cache: ${tag}"
           notes="Cache for branch ${REPO_BRANCH}, config ${CONFIG_FILE}, commit ${GITHUB_SHA}"
+          # 清理旧分片资产，避免缓存变小后残留
+          gh api "repos/${{ github.repository }}/releases/tags/$tag" --jq '.assets[].name' 2>/dev/null \
+            | grep '\.tar\.gz\.part_' \
+            | while read -r asset; do
+                gh release delete-asset "$tag" "$asset" -y || true
+              done || true
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag 已存在，覆盖上传缓存资产"
-            gh release upload "$tag" openwrt/buildcache/*.tar.gz --clobber
+            gh release edit "$tag" --prerelease || true
+            gh release upload "$tag" openwrt/buildcache/* --clobber
           else
             gh api "repos/${{ github.repository }}/git/refs" \
               --method POST \
@@ -223,10 +292,11 @@ jobs:
             gh release create "$tag" \
               --title "$title" \
               --notes "$notes" \
-              openwrt/buildcache/*.tar.gz
+              --prerelease \
+              openwrt/buildcache/*
           fi
 
-      - name: Compile the firmware
+      - name: 编译固件
         id: compile
         run: |
           cd openwrt
@@ -236,7 +306,7 @@ jobs:
           echo "DEVICE_NAME=_NEW" >> $GITHUB_ENV
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
-      - name: sendMsg And wait
+      - name: 发送通知并等待
         id: sendMsg
         if: failure() || (inputs.ssh && !cancelled())
         run: |
@@ -256,29 +326,29 @@ jobs:
           done
           echo "继续执行后续操作..."
 
-      - name: Check space usage and check bin
+      - name: 检查磁盘空间和产物
         if: (!cancelled())
         run: |
           df -hT
           cd openwrt
-          tree bin
+          tree bin 2>/dev/null || true
 
-      - name: targz build dir
-        if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
+      - name: 打包 bin 目录
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true' && !cancelled()
         run: |
           cd openwrt
           tar -czf bin.tar.gz bin
 
-      - name: Upload bin directory
+      - name: 上传 bin 产物
         uses: actions/upload-artifact@main
         if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
         with:
           name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: openwrt/bin.tar.gz
 
-      - name: Organize files
+      - name: 整理固件文件
         id: organize
-        if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
         run: |
           cd openwrt/bin/targets/*/*
           tar -czf targets_packages.tar.gz packages
@@ -288,29 +358,29 @@ jobs:
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: Upload firmware directory
+      - name: 上传固件产物
         uses: actions/upload-artifact@main
         if: steps.organize.outputs.status == 'success' && !cancelled()
         with:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      - name: Upload firmware to Wenshushu
+      - name: 上传固件到文叔叔
         id: wenshushu
         if: steps.organize.outputs.status == 'success' && env.UPLOAD_WSS == 'true' && !cancelled()
         run: |
           curl -fsSL git.io/file-transfer | sh
           ./transfer wss -s -p 16 --no-progress ${FIRMWARE} 2>&1 | tee wenshushu.log
           echo "::warning file=wenshushu.com::$(cat wenshushu.log | grep https)"
-          echo "::set-output name=url::$(cat wenshushu.log | grep Download | grep https | cut -f3 -d" ")"
+          echo "url=$(cat wenshushu.log | grep Download | grep https | cut -f3 -d " ")" >> $GITHUB_OUTPUT
 
-      - name: Generate release tag
+      - name: 生成固件 Release 标签
         id: tag
         if: steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
         run: |
-          echo "::set-output name=release_tag::$(date +"%Y.%m.%d-%H%M")"
+          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
           touch release.txt
-          [ $UPLOAD_WSS = true ] && echo "🔗 [Wenshushu](${{ steps.wenshushu.outputs.url }})" >> release.txt
+          [ "$UPLOAD_WSS" = "true" ] && echo "🔗 [Wenshushu](${{ steps.wenshushu.outputs.url }})" >> release.txt || true
           echo "自定义构建参数" >> release.txt
           echo "REPO_URL: $REPO_URL" >> release.txt
           echo "REPO_BRANCH: $REPO_BRANCH" >> release.txt
@@ -321,18 +391,19 @@ jobs:
           echo "DIY_P2_SH: $DIY_P2_SH" >> release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: Create Release for this commit
+      - name: 创建固件 Release
         if: steps.tag.outputs.status == 'success' && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="build-${{ steps.tag.outputs.release_tag }}"
-          date_str="$(date -u +%Y-%m-%d)"
           title="OpenWrt build: ${{ steps.tag.outputs.release_tag }}"
-          notes="Automated release for commit ${GITHUB_SHA} on ${GITHUB_REF_NAME}"
-
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${{ github.repository }}/git/refs" \
+            --method POST \
+            --field ref="refs/tags/$tag" \
+            --field sha="$GITHUB_SHA" || true
           gh release create "$tag" \
-            --target "$GITHUB_SHA" \
             --title "$title" \
             --notes-file release.txt \
             "${{ env.FIRMWARE }}/*"
