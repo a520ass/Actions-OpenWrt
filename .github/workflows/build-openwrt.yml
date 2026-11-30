@@ -1,4 +1,3 @@
-
 name: Build OpenWrt
 
 on:
@@ -8,27 +7,28 @@ on:
       ssh:
         description: 'SSH connection to Actions'
         required: false
-        default: 'false'
+        type: boolean
+        default: false
       repo_url:
         description: 'REPO URL'
         required: true
-        default: 'https://github.com/openwrt/openwrt'
+        default: 'https://github.com/a520ass/openwrt'
       repo_branch:
         description: 'REPO BRANCH'
         required: true
-        default: 'v24.10.0'
+        default: 'meson'
       patch_version:
         description: 'PATCH VERSION'
         required: true
-        default: 'v24.10.0'
+        default: 'meson'
       config_file:
         description: 'CONFIG FILE'
         required: true
-        default: 'msm8916.config'
+        default: 'meson.config'
       p1_sh:
         description: 'DIY P1 SH (OR PATCH SH)'
         required: true
-        default: 'diy-patcham.sh'
+        default: 'diy-part1.sh'
       p2_sh:
         description: 'DIY P2 SH'
         required: true
@@ -36,7 +36,17 @@ on:
       upload_bin:
         description: 'upload build dir'
         required: true
-        default: 'false'
+        type: boolean
+        default: false
+      download_cache:
+        description: 'Download build cache (dl / build_dir / staging_dir)'
+        required: false
+        type: boolean
+        default: true
+      cache_release:
+        description: 'Cache release name (auto from branch + config if empty)'
+        required: false
+        default: ''
 
 env:
   REPO_URL: ${{ inputs.repo_url }}
@@ -50,6 +60,8 @@ env:
   UPLOAD_FIRMWARE: true
   UPLOAD_WSS: false
   UPLOAD_RELEASE: true
+  # workflow_dispatch 时用勾选值；repository_dispatch 无 inputs，默认开启缓存
+  DOWNLOAD_CACHE: ${{ github.event_name == 'repository_dispatch' && 'true' || inputs.download_cache }}
   TZ: Asia/Shanghai
 
 permissions:
@@ -89,6 +101,24 @@ jobs:
           find openwrt/tools openwrt/toolchain -exec touch -h -d @1600000000 {} +
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
+      - name: Set cache release
+        id: cache-release
+        run: |
+          BRANCH="${REPO_BRANCH:-meson}"
+          CONFIG="${CONFIG_FILE:-meson.config}"
+          # 分支名可能含 / 等字符，清洗成合法 tag 片段
+          safe_branch=$(echo "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
+          safe_config=$(echo "$CONFIG" | sed 's#[^A-Za-z0-9._-]#-#g')
+          manual="${{ inputs.cache_release }}"
+          if [ -n "$manual" ]; then
+            release="$manual"
+          else
+            release="buildcache-${safe_branch}-${safe_config}"
+          fi
+          echo "CACHE_RELEASE=$release" >> $GITHUB_ENV
+          echo "release=$release" >> $GITHUB_OUTPUT
+          echo "Cache release: $release"
+
       - name: Load custom feeds
         run: |
           [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
@@ -96,6 +126,13 @@ jobs:
           chmod +x $DIY_P1_SH
           cd openwrt
           $GITHUB_WORKSPACE/$DIY_P1_SH ${{ env.PATCH_VERSION }}
+
+      - name: download dl
+        if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
+        run: |
+          cd openwrt
+          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/dl.tar.gz
+          tar -xzf dl.tar.gz
 
       - name: Update feeds
         run: cd openwrt && ./scripts/feeds update -a
@@ -110,7 +147,7 @@ jobs:
           chmod +x $DIY_P2_SH
           cd openwrt
           $GITHUB_WORKSPACE/$DIY_P2_SH ${{ env.PATCH_VERSION }}
-      
+
       - name: start frpc
         uses: a520ass/frpc_action@main
         with:
@@ -119,56 +156,75 @@ jobs:
           authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
           host_key: ${{ secrets.HOST_KEY }}
           config: ${{ secrets.FRPC_SERVER_CONF }}
-          
+
       # - name: SSH connection to Actions
       #   uses: P3TERX/ssh2actions@v1.0.0
-      #   if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false' && !cancelled()) || contains(github.event.action, 'ssh')
+      #   if: (inputs.ssh && !cancelled()) || contains(github.event.action, 'ssh')
       #   env:
       #     TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       #     TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
-      - name: Download package
-        id: package
+      - name: defconfig
+        id: defconfig
         run: |
           cd openwrt
           make defconfig
-          make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
 
-      - name: Restore cached 
+      - name: Download cache
         id: cache-openwrt-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            openwrt/build_dir
-            openwrt/staging_dir
-            openwrt/tools
-            openwrt/toolchain
-            openwrt/tmp
-          key: ${{ runner.os }}-openwrt-${{ env.REPO_BRANCH }}-${{ env.CONFIG_FILE }}
+        if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
+        run: |
+          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/build_dir.tar.gz
+          wget https://github.com/a520ass/Actions-OpenWrt/releases/download/${CACHE_RELEASE}/staging_dir.tar.gz
+          tar -xzf build_dir.tar.gz
+          tar -xzf staging_dir.tar.gz
+          # 恢复的文件统一刷新为当前时间，避免比本次新生成的 .config 等文件旧而触发重新编译
+          find staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-* -exec touch -h -d "@$(date +%s)" {} +
+          echo "status=success" >> $GITHUB_OUTPUT
 
       - name: Compile toolchain
         id: compile-toolchain
-        if: steps.cache-openwrt-restore.outputs.cache-hit != 'true' && !cancelled()
+        if: steps.cache-openwrt-restore.outputs.status != 'success' && !cancelled()
         run: |
           cd openwrt
           echo -e "$(nproc) thread compile toolchain"
           make -j$(nproc) tools/install toolchain/install || make -j1 V=s tools/install toolchain/install
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: Save cached 
-        id: cache-openwrt-save
-        uses: actions/cache/save@v4
-        if: steps.cache-openwrt-restore.outputs.cache-hit != 'true' && steps.compile-toolchain.outputs.status == 'success' && !cancelled()
-        with:
-          path: |
-            openwrt/build_dir
-            openwrt/staging_dir
-            openwrt/tools
-            openwrt/toolchain
-            openwrt/tmp
-          key: ${{ runner.os }}-openwrt-${{ env.REPO_BRANCH }}-${{ env.CONFIG_FILE }}
+      - name: targz build cache
+        id: cache-targz
+        if: steps.compile-toolchain.outputs.status == 'success' && !cancelled()
+        run: |
+          cd openwrt
+          mkdir -p buildcache
+          tar -czf buildcache/dl.tar.gz dl
+          tar -czf buildcache/feeds.tar.gz feeds
+          tar -czf buildcache/build_dir.tar.gz build_dir
+          tar -czf buildcache/staging_dir.tar.gz staging_dir
+          ls -lh buildcache
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: Upload build cache release
+        if: steps.cache-targz.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${CACHE_RELEASE}"
+          title="OpenWrt build cache: ${tag}"
+          notes="Cache for branch ${REPO_BRANCH}, config ${CONFIG_FILE}, commit ${GITHUB_SHA}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，覆盖上传缓存资产"
+            gh release upload "$tag" openwrt/buildcache/*.tar.gz --clobber
+          else
+            gh api "repos/${{ github.repository }}/git/refs" \
+              --method POST \
+              --field ref="refs/tags/$tag" \
+              --field sha="$GITHUB_SHA" || true
+            gh release create "$tag" \
+              --title "$title" \
+              --notes "$notes" \
+              openwrt/buildcache/*.tar.gz
+          fi
 
       - name: Compile the firmware
         id: compile
@@ -182,7 +238,7 @@ jobs:
 
       - name: sendMsg And wait
         id: sendMsg
-        if: failure() || (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false' && !cancelled())
+        if: failure() || (inputs.ssh && !cancelled())
         run: |
           wget --no-check-certificate -q -O - "http://www.pushplus.plus/send?token=${{ secrets.PUSHPLUS_TOKEN }}&title=BUILD_MSG&content=BUILD_OP_WAIT&template=html"
           touch /tmp/hf.lock
@@ -206,16 +262,12 @@ jobs:
           df -hT
           cd openwrt
           tree bin
-          
+
       - name: targz build dir
         if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
         run: |
           cd openwrt
           tar -czf bin.tar.gz bin
-          tar -czf dl.tar.gz dl
-          tar -czf feeds.tar.gz feeds
-          tar -czf build_dir.tar.gz build_dir
-          tar -czf staging_dir.tar.gz staging_dir
 
       - name: Upload bin directory
         uses: actions/upload-artifact@main
@@ -223,34 +275,6 @@ jobs:
         with:
           name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: openwrt/bin.tar.gz
-
-      - name: Upload dl directory
-        uses: actions/upload-artifact@main
-        if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
-        with:
-          name: OpenWrt_dl${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: openwrt/dl.tar.gz
-
-      - name: Upload feeds directory
-        uses: actions/upload-artifact@main
-        if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
-        with:
-          name: OpenWrt_feeds${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: openwrt/feeds.tar.gz
-
-      - name: Upload build_dir directory
-        uses: actions/upload-artifact@main
-        if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
-        with:
-          name: OpenWrt_build_dir${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: openwrt/build_dir.tar.gz
-
-      - name: Upload staging_dir directory
-        uses: actions/upload-artifact@main
-        if: env.UPLOAD_BIN_DIR == 'true' && !cancelled()
-        with:
-          name: OpenWrt_staging_dir${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: openwrt/staging_dir.tar.gz
 
       - name: Organize files
         id: organize
