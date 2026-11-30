@@ -226,6 +226,8 @@ jobs:
             tar -xzf staging_dir.tar.gz
             # 恢复的文件统一刷新为当前时间，避免比本次新生成的 .config 等文件旧而触发重新编译
             find staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-* -exec touch -h -d "@$(date +%s)" {} + 2>/dev/null || true
+            # tools 的 .prepared 标记文件名里带源码文件的修改时间，固定时间后缓存的工具链才能被识别
+            find tools toolchain -exec touch -h -d @1600000000 {} +
             echo "status=success" >> $GITHUB_OUTPUT
           else
             echo "构建缓存不存在或不完整，将从零编译工具链"
