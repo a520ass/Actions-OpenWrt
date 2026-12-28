@@ -38,6 +38,11 @@ on:
         required: true
         type: boolean
         default: false
+      enable_ccache:
+        description: '启用 ccache 编译缓存加速（首次建缓存，后续编译提速）'
+        required: false
+        type: boolean
+        default: true
       download_cache:
         description: 'Download build cache (dl / build_dir / staging_dir)'
         required: false
@@ -67,6 +72,13 @@ env:
   UPLOAD_RELEASE: true
   # workflow_dispatch 时用勾选值；repository_dispatch 无 inputs，默认开启缓存
   DOWNLOAD_CACHE: ${{ github.event_name == 'repository_dispatch' && 'true' || inputs.download_cache }}
+  # workflow_dispatch 用勾选值；repository_dispatch 无 inputs，默认开启 ccache
+  ENABLE_CCACHE: ${{ github.event_name == 'repository_dispatch' && 'true' || inputs.enable_ccache }}
+  # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
+  CCACHE_MAXSIZE: 4G
   TZ: Asia/Shanghai
 
 permissions:
@@ -86,7 +98,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force
           sudo -E apt-get -qq update
-          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget patchutils android-sdk-libsparse-utils mkbootimg tree
+          sudo -E apt-get -qq install build-essential ccache clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget patchutils android-sdk-libsparse-utils mkbootimg tree
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "$TZ"
@@ -105,6 +117,16 @@ jobs:
           # tools 的 .prepared 标记文件名里带源码文件的修改时间，固定时间后缓存的工具链才能被识别
           find openwrt/tools openwrt/toolchain -exec touch -h -d @1600000000 {} +
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+      - name: 恢复 ccache 缓存
+        if: env.ENABLE_CCACHE == 'true' && !cancelled()
+        uses: actions/cache@v4
+        with:
+          path: /workdir/openwrt/.ccache
+          key: openwrt-ccache-${{ hashFiles('*.config') }}-${{ github.run_id }}
+          restore-keys: |
+            openwrt-ccache-${{ hashFiles('*.config') }}-
+            openwrt-ccache-
 
       - name: 生成缓存 Release 名称
         id: cache-release
@@ -195,6 +217,11 @@ jobs:
       - name: 生成默认配置
         run: |
           cd openwrt
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            # 先去掉旧的 CONFIG_CCACHE 行再追加，避免配置文件里有 'is not set' 残留
+            sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set/d; /^CONFIG_DEVEL=/d' .config
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          fi
           make defconfig
 
       - name: 下载构建缓存
@@ -302,8 +329,15 @@ jobs:
         id: compile
         run: |
           cd openwrt
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
           echo -e "$(nproc) thread compile"
           make -j$(nproc) || make -j1 || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
           echo "status=success" >> $GITHUB_OUTPUT
           echo "DEVICE_NAME=_NEW" >> $GITHUB_ENV
           echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
@@ -391,6 +425,7 @@ jobs:
           echo "CONFIG_FILE: $CONFIG_FILE" >> release.txt
           echo "DIY_P1_SH: $DIY_P1_SH" >> release.txt
           echo "DIY_P2_SH: $DIY_P2_SH" >> release.txt
+          echo "ENABLE_CCACHE: $ENABLE_CCACHE" >> release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: 创建固件 Release
@@ -409,3 +444,4 @@ jobs:
             --title "$title" \
             --notes-file release.txt \
             "${{ env.FIRMWARE }}/*"
+
