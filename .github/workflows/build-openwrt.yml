@@ -24,7 +24,7 @@ on:
       config_file:
         description: 'CONFIG FILE'
         required: true
-        default: 'gm630.config'
+        default: 'zx279128.config'
       p1_sh:
         description: 'DIY P1 SH (OR PATCH SH)'
         required: true
