@@ -82,6 +82,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@main
 
+      # 由 repo_branch + config_file 生成缓存前缀，使不同分支/架构的编译缓存相互隔离
+      - name: Compute cache prefix
+        id: cache-prefix
+        run: |
+          BRANCH="${REPO_BRANCH:-v24.10.0}"
+          CONFIG="${CONFIG_FILE:-msm8916.config}"
+          safe_branch=$(echo "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
+          safe_config=$(echo "$CONFIG" | sed 's#[^A-Za-z0-9._-]#-#g')
+          CACHE_PREFIX="${safe_branch}-${safe_config}"
+          echo "CACHE_PREFIX=$CACHE_PREFIX" >> "$GITHUB_ENV"
+          echo "prefix=$CACHE_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "Cache prefix: $CACHE_PREFIX"
+
       - name: Initialization environment
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -110,25 +123,25 @@ jobs:
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
       # 缓存在 clone 之后恢复，否则目录非空会导致 git clone 失败
-      # dl 与机型无关，共用一份，按前缀恢复最新的
+      # 按 repo_branch + config_file 前缀恢复，不同架构各自独立
       - name: Restore download cache
         id: dl-cache
         if: env.CACHE_MODE != '不使用缓存'
         uses: actions/cache/restore@v4
         with:
           path: /workdir/openwrt/dl
-          key: openwrt-dl-
+          key: openwrt-dl-${{ env.CACHE_PREFIX }}-
           restore-keys: |
-            openwrt-dl-
+            openwrt-dl-${{ env.CACHE_PREFIX }}-
       
       - name: Restore compiler cache
         if: env.CACHE_MODE == '使用缓存' || env.CACHE_MODE == '只读缓存'
         uses: actions/cache/restore@v4
         with:
           path: /workdir/openwrt/.ccache
-          key: openwrt-ccache-an7581-${{ github.run_id }}-${{ github.run_attempt }}
+          key: openwrt-ccache-${{ env.CACHE_PREFIX }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            openwrt-ccache-an7581-
+            openwrt-ccache-${{ env.CACHE_PREFIX }}-
 
       - name: Load custom feeds
         run: |
@@ -174,7 +187,7 @@ jobs:
           make download -j8
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
-          echo "dl_key=openwrt-dl-$(find dl -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "dl_key=openwrt-dl-${CACHE_PREFIX}-$(find dl -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       # key 按 dl 文件列表计算，没有新下载的文件时跳过上传
       - name: Save download cache
@@ -198,7 +211,7 @@ jobs:
             git rev-parse "HEAD:target/linux/$BOARD/$SUBTARGET/target.mk" 2>/dev/null || true
             grep -E '^CONFIG_(ARCH|TARGET_ARCH_PACKAGES|CPU_TYPE|TARGET_OPTIMIZATION|EXTRA_OPTIMIZATION|SOFT_FLOAT|GCC_|BINUTILS_|LIBC|MUSL|GLIBC|TOOLCHAIN|EXTERNAL_TOOLCHAIN|USE_|CCACHE|DEVEL|INSTALL_|GDB|SSP_|BUILD_NLS)' .config
           } | sha256sum | cut -c1-16)
-          echo "key=openwrt-toolchain-an7581-$HASH" >> "$GITHUB_OUTPUT"
+          echo "key=openwrt-toolchain-${CACHE_PREFIX}-$HASH" >> "$GITHUB_OUTPUT"
       
       - name: Restore toolchain cache
         id: toolchain-cache
@@ -271,16 +284,16 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /workdir/openwrt/.ccache
-          key: openwrt-ccache-an7581-${{ github.run_id }}-${{ github.run_attempt }}
+          key: openwrt-ccache-${{ env.CACHE_PREFIX }}-${{ github.run_id }}-${{ github.run_attempt }}
       
-      # 每类缓存只保留最新一份，避免超过仓库 10GB 上限后被自动淘汰
+      # 每个架构的每类缓存只保留最新一份，避免超过仓库 10GB 上限后被自动淘汰
       - name: Remove old caches
         if: always() && (env.CACHE_MODE == '使用缓存' || env.CACHE_MODE == '重新编译')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          for PREFIX in openwrt-dl- openwrt-ccache-an7581- openwrt-toolchain-an7581-; do
+          for PREFIX in "openwrt-dl-${CACHE_PREFIX}-" "openwrt-ccache-${CACHE_PREFIX}-" "openwrt-toolchain-${CACHE_PREFIX}-"; do
             gh cache list --key "$PREFIX" --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id' |
             while read -r ID; do
               echo "deleting cache $ID ($PREFIX)"
@@ -387,8 +400,12 @@ jobs:
           title="OpenWrt build: ${date_str}"
           notes="Automated release for commit ${GITHUB_SHA} on ${GITHUB_REF_NAME}"
 
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${{ github.repository }}/git/refs" \
+            --method POST \
+            --field ref="refs/tags/$tag" \
+            --field sha="$GITHUB_SHA" || true
           gh release create "$tag" \
-            --target "$GITHUB_SHA" \
             --title "$title" \
             --notes-file release.txt \
             "${{ env.FIRMWARE }}/*"
